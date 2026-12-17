@@ -2,11 +2,15 @@
  * Telegram-бот @iloyou###: принимает email и записывает его
  * в Google Таблицу на лист «Задача 2».
  *
- * Работает через опрос Telegram (getUpdates) по триггеру раз в минуту.
- * Вебхук не используется: веб-приложение Apps Script отвечает редиректом 302,
- * и Telegram считает такой ответ ошибкой.
+ * Сообщения приходят через вебхук и обрабатываются сразу.
+ * Веб-приложение Apps Script всегда отвечает редиректом 302, и Telegram
+ * считает доставку неудачной: повторяет сообщение и держит очередь.
+ * Поэтому после каждого сообщения бот сам снимает вебхук, забирает очередь
+ * через getUpdates (это подтверждает доставку) и ставит вебхук обратно.
+ * Триггер watchdog раз в минуту страхует, если очередь всё же застряла.
  *
- * Токен бота хранится в свойствах скрипта (BOT_TOKEN), а не в коде.
+ * Токен бота хранится в свойствах скрипта (BOT_TOKEN), адрес веб-приложения —
+ * в WEBAPP_URL.
  */
 
 const SPREADSHEET_ID = '1wvPQ3mHngiV2nRUHcL3_6LWYHyBdr01uzQrhU9sOHi0';
@@ -14,35 +18,77 @@ const SHEET_NAME = 'Задача 2';
 const HEADERS = ['Дата и время', 'Email', 'Username', 'Имя', 'Chat ID'];
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const OFFSET_KEY = 'LAST_UPDATE_ID';
+const ALLOWED_UPDATES = ['message', 'edited_message'];
 
-/* ---------- Опрос Telegram ---------- */
+/* ---------- Вебхук ---------- */
 
-/** Забирает новые сообщения и обрабатывает их. Запускается триггером раз в минуту. */
-function poll() {
+function doPost(e) {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;
+  if (!lock.tryLock(20000)) return ok_();
   try {
-    const props = PropertiesService.getScriptProperties();
-    const last = Number(props.getProperty(OFFSET_KEY) || 0);
-    const res = telegram_('getUpdates', {
-      offset: last + 1,
-      timeout: 0,
-      allowed_updates: ['message', 'edited_message'],
-    });
-    if (!res.ok) throw new Error(JSON.stringify(res));
-
-    res.result.forEach((update) => {
-      try {
-        const msg = update.message || update.edited_message;
-        if (msg && msg.chat) handleMessage_(msg);
-      } catch (err) {
-        console.error(err);
-      }
-      props.setProperty(OFFSET_KEY, String(update.update_id));
-    });
+    processUpdate_(JSON.parse(e.postData.contents));
+    flush_();
+  } catch (err) {
+    console.error(err);
   } finally {
     lock.releaseLock();
   }
+  return ok_();
+}
+
+/** Обрабатывает обновление один раз: уже обработанные пропускает по update_id. */
+function processUpdate_(update) {
+  const props = PropertiesService.getScriptProperties();
+  const last = Number(props.getProperty(OFFSET_KEY) || 0);
+  if (!update || update.update_id <= last) return;
+  try {
+    const msg = update.message || update.edited_message;
+    if (msg && msg.chat) handleMessage_(msg);
+  } catch (err) {
+    console.error(err);
+  }
+  props.setProperty(OFFSET_KEY, String(update.update_id));
+}
+
+/** Снимает вебхук, забирает и подтверждает очередь, ставит вебхук обратно. */
+function flush_() {
+  const props = PropertiesService.getScriptProperties();
+  check_(telegram_('deleteWebhook', { drop_pending_updates: false }));
+  for (;;) {
+    const last = Number(props.getProperty(OFFSET_KEY) || 0);
+    const res = check_(telegram_('getUpdates', { offset: last + 1, timeout: 0, allowed_updates: ALLOWED_UPDATES }));
+    if (!res.result.length) break;
+    res.result.forEach(processUpdate_);
+  }
+  check_(telegram_('setWebhook', { url: webAppUrl_(), allowed_updates: ALLOWED_UPDATES }));
+}
+
+/** Страховка: раз в минуту проверяет, не застряла ли очередь. */
+function watchdog() {
+  const info = check_(telegram_('getWebhookInfo', {})).result;
+  if (info.url && !info.pending_update_count) return;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  try {
+    flush_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function webAppUrl_() {
+  const url = PropertiesService.getScriptProperties().getProperty('WEBAPP_URL');
+  if (!url) throw new Error('Не задан WEBAPP_URL в свойствах скрипта');
+  return url;
+}
+
+function check_(res) {
+  if (!res.ok) throw new Error(JSON.stringify(res));
+  return res;
+}
+
+function ok_() {
+  return ContentService.createTextOutput('ok');
 }
 
 function doGet() {
@@ -144,16 +190,14 @@ function setupSheet() {
   console.log('Лист «' + SHEET_NAME + '» готов');
 }
 
-/** Отключает вебхук, ставит триггер опроса раз в минуту и сразу обрабатывает очередь. */
-function setupPolling() {
-  console.log('deleteWebhook: ' + JSON.stringify(telegram_('deleteWebhook', {})));
+/** Включает вебхук и страховочный триггер watchdog раз в минуту. */
+function setupWebhook() {
   ScriptApp.getProjectTriggers()
-    .filter((t) => t.getHandlerFunction() === 'poll')
+    .filter((t) => ['poll', 'watchdog'].includes(t.getHandlerFunction()))
     .forEach((t) => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('poll').timeBased().everyMinutes(1).create();
-  console.log('Триггер poll: раз в минуту');
-  poll();
-  console.log('Очередь обработана');
+  ScriptApp.newTrigger('watchdog').timeBased().everyMinutes(1).create();
+  flush_();
+  console.log(JSON.stringify(telegram_('getWebhookInfo', {}), null, 2));
 }
 
 /** Показывает состояние бота: вебхук, очередь, ошибки. */
