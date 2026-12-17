@@ -10,6 +10,6 @@
 ## Задача №2 — Telegram-бот → Google Таблица
 Бот принимает email и записывает его на лист «Задача 2» Google Таблицы.
 
-- Код: [`chatbot/Code.gs`](chatbot/Code.gs) — Google Apps Script (вебхук Telegram).
+- Код: [`chatbot/Code.gs`](chatbot/Code.gs) — Google Apps Script (опрос Telegram по триггеру).
 - Инструкция по запуску: [`chatbot/README.md`](chatbot/README.md).
 - Токен бота хранится в свойствах скрипта, в репозитории его нет.
